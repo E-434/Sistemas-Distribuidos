@@ -195,16 +195,17 @@ class DistributedClient:
                             self._try_rediscover_frontend()
                         continue
 
-                    if ack.get("status") not in (STATUS_PROCESSED, STATUS_DUPLICATE):
+                    status = ack.get("status")
+                    if status not in (STATUS_PROCESSED, STATUS_DUPLICATE):
                         self.output_queue.put(
                             client_frontend_error(
                                 self.client_endpoint,
                                 current_id,
-                                ack.get("status"),
+                                status,
                             )
                         )
-                        self.stop_event.set()
-                        return
+                        self._try_rediscover_frontend()
+                        continue
 
                     self.output_queue.put(
                         ack_received(

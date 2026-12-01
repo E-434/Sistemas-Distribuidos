@@ -1429,9 +1429,39 @@ class DistributedServer:
                 discovery_sock.close()
         return None, ""
 
-    def run(self) -> None:
+    def _discover_with_patience(
+        self,
+        patience_seconds: float,
+        exclude_frontend_id: str | None = None,
+    ) -> tuple[tuple[str, int] | None, str]:
+        deadline = time.monotonic() + patience_seconds
+        attempt = 0
         while True:
-            frontend_addr, frontend_id = self._try_discover_frontend()
+            attempt += 1
+            addr, fid = self._try_discover_frontend(
+                exclude_frontend_id=exclude_frontend_id,
+                max_attempts=1,
+            )
+            if addr is not None:
+                return addr, fid
+            if time.monotonic() >= deadline:
+                return None, ""
+            _log(
+                "no_frontend_yet aguardando eleição estabilizar "
+                f"(tentativa {attempt}, restam "
+                f"{max(0.0, deadline - time.monotonic()):.1f}s)"
+            )
+
+    def run(self) -> None:
+        promotion_patience = (
+            self.cluster_config.heartbeat_timeout_seconds
+            + 8 * self.cluster_config.election_ack_timeout_seconds
+            + 1.5
+        )
+        while True:
+            frontend_addr, frontend_id = self._discover_with_patience(
+                promotion_patience
+            )
 
             if frontend_addr is not None:
                 ReplicaManagerNode(
