@@ -124,6 +124,7 @@ def make_replica_register(
     node_id: str,
     listen_port: int,
     ring_port: int | None = None,
+    advertised_ip: str | None = None,
 ) -> bytes:
     payload: dict[str, Any] = {
         "type": TYPE_REPLICA_REGISTER,
@@ -132,6 +133,8 @@ def make_replica_register(
     }
     if ring_port is not None:
         payload["ring_port"] = ring_port
+    if advertised_ip:
+        payload["advertised_ip"] = advertised_ip
     return encode_message(payload)
 
 
@@ -268,18 +271,20 @@ def make_election(
     candidate_port: int,
     origin_id: str,
     hop_index: int,
+    failed_frontend_id: str = "",
 ) -> bytes:
-    return encode_message(
-        {
-            "type": TYPE_ELECTION,
-            "sender_id": sender_id,
-            "candidate_id": candidate_id,
-            "candidate_ip": candidate_ip,
-            "candidate_port": candidate_port,
-            "origin_id": origin_id,
-            "hop_index": hop_index,
-        }
-    )
+    payload: dict[str, Any] = {
+        "type": TYPE_ELECTION,
+        "sender_id": sender_id,
+        "candidate_id": candidate_id,
+        "candidate_ip": candidate_ip,
+        "candidate_port": candidate_port,
+        "origin_id": origin_id,
+        "hop_index": hop_index,
+    }
+    if failed_frontend_id:
+        payload["failed_frontend_id"] = failed_frontend_id
+    return encode_message(payload)
 
 
 def make_election_ack(
