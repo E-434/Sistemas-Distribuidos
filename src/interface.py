@@ -30,9 +30,12 @@ def client_discovery_attempt(
     max_attempts: int,
     port: int,
 ) -> str:
+    attempt_label = (
+        f"{attempt}/{max_attempts}" if max_attempts > 0 else f"{attempt}/unbounded"
+    )
     return format_client_log(
         client_endpoint,
-        f"discovery_attempt attempt {attempt}/{max_attempts} port {port}",
+        f"discovery_attempt attempt {attempt_label} port {port}",
     )
 
 

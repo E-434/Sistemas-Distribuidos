@@ -9,7 +9,7 @@ import time
 import uuid
 from typing import Final
 
-from descoberta import discover_frontend
+from descoberta import discover_frontend, discover_frontend_forever
 from interface import client_server_addr, format_client_log
 from protocolo import (
     TYPE_SUM_RESULT,
@@ -23,18 +23,6 @@ REDISCOVER_AFTER_RETRIES: Final[int] = 5
 
 NUM_REQUESTS: Final[int] = 1_000_000
 VALUE: Final[int] = 1
-
-
-def discover_frontend_forever(
-    sock: socket.socket,
-    port: int,
-    client_id: str,
-) -> tuple[tuple[str, int], str]:
-    while True:
-        try:
-            return discover_frontend(sock, port, client_id)
-        except RuntimeError:
-            continue
 
 
 def wait_for_ack(

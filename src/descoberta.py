@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+import time
 from typing import Final
 
 from protocolo import (
@@ -16,6 +17,7 @@ from protocolo import (
 BUFFER_SIZE: Final[int] = 4096
 DISCOVERY_TIMEOUT_SECONDS: Final[float] = 0.150
 DISCOVERY_RETRIES: Final[int] = 3
+DISCOVERY_RETRY_DELAY_SECONDS: Final[float] = 0.2
 
 
 def get_local_ip(peer_ip: str = "8.8.8.8") -> str:
@@ -93,11 +95,24 @@ def discover_frontend(
                 continue
             if exclude_frontend_id and frontend_id == exclude_frontend_id:
                 continue
-            if frontend_ip in ("0.0.0.0", ""):
-                frontend_ip = sender[0] if sender[0] != "0.0.0.0" else get_local_ip()
+            if sender[0] == "127.0.0.1":
+                frontend_ip = "127.0.0.1"
             return (frontend_ip, port), frontend_id
 
     raise RuntimeError("nenhum front-end encontrado via descoberta UDP")
+
+
+def discover_frontend_forever(
+    sock: socket.socket,
+    port: int,
+    client_id: str,
+) -> tuple[tuple[str, int], str]:
+    """Repete a descoberta enquanto a eleição/indisponibilidade não termina."""
+    while True:
+        try:
+            return discover_frontend(sock, port, client_id)
+        except RuntimeError:
+            time.sleep(DISCOVERY_RETRY_DELAY_SECONDS)
 
 
 def respond_to_discovery(
@@ -108,10 +123,10 @@ def respond_to_discovery(
 ) -> None:
     """Responde unicast à descoberta com a identidade/endereço do front-end."""
     client_ip, client_port = sender
-    if advertised_ip and advertised_ip not in ("0.0.0.0", ""):
+    if client_ip == "127.0.0.1":
+        frontend_ip = "127.0.0.1"
+    elif advertised_ip:
         frontend_ip = advertised_ip
-    elif client_ip in ("127.0.0.1", "localhost"):
-        frontend_ip = get_local_ip("8.8.8.8")
     else:
         frontend_ip = get_local_ip(client_ip)
 

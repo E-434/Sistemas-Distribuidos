@@ -124,7 +124,6 @@ def make_replica_register(
     node_id: str,
     listen_port: int,
     ring_port: int | None = None,
-    advertised_ip: str | None = None,
 ) -> bytes:
     payload: dict[str, Any] = {
         "type": TYPE_REPLICA_REGISTER,
@@ -133,8 +132,6 @@ def make_replica_register(
     }
     if ring_port is not None:
         payload["ring_port"] = ring_port
-    if advertised_ip:
-        payload["advertised_ip"] = advertised_ip
     return encode_message(payload)
 
 

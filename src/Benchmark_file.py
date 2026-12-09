@@ -10,7 +10,7 @@ import time
 import uuid
 from typing import Final, List, Optional
 
-from descoberta import discover_frontend
+from descoberta import discover_frontend, discover_frontend_forever
 from interface import client_server_addr, format_client_log
 from protocolo import (
     TYPE_SUM_RESULT,
@@ -21,18 +21,6 @@ from protocolo import (
 BUFFER_SIZE: Final[int] = 4096
 REQUEST_TIMEOUT: Final[float] = 0.100
 REDISCOVER_AFTER_RETRIES: Final[int] = 5
-
-
-def discover_frontend_forever(
-    sock: socket.socket,
-    port: int,
-    client_id: str,
-) -> tuple[tuple[str, int], str]:
-    while True:
-        try:
-            return discover_frontend(sock, port, client_id)
-        except RuntimeError:
-            continue
 
 
 def load_numbers_from_file(filepath: str) -> List[int]:
