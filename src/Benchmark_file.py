@@ -23,6 +23,18 @@ REQUEST_TIMEOUT: Final[float] = 0.100
 REDISCOVER_AFTER_RETRIES: Final[int] = 5
 
 
+def discover_frontend_forever(
+    sock: socket.socket,
+    port: int,
+    client_id: str,
+) -> tuple[tuple[str, int], str]:
+    while True:
+        try:
+            return discover_frontend(sock, port, client_id)
+        except RuntimeError:
+            continue
+
+
 def load_numbers_from_file(filepath: str) -> List[int]:
     """Carrega os números do arquivo de texto linha a linha."""
     if not os.path.exists(filepath):
@@ -120,7 +132,7 @@ def main() -> None:
     client_id = uuid.uuid4().hex
 
     try:
-        server_addr, frontend_id = discover_frontend(sock, port, client_id)
+        server_addr, frontend_id = discover_frontend_forever(sock, port, client_id)
         fe_endpoint = f"{server_addr[0]}:{server_addr[1]}"
 
         print(client_server_addr(client_endpoint, fe_endpoint, frontend_id))

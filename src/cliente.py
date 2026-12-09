@@ -28,8 +28,6 @@ from protocolo import STATUS_DUPLICATE, STATUS_PROCESSED
 
 DEFAULT_TIMEOUT_SECONDS: Final[float] = 0.010
 REDISCOVER_AFTER_RETRIES: Final[int] = 5
-STARTUP_DISCOVERY_ATTEMPTS: Final[int] = 25
-STARTUP_DISCOVERY_RETRY_DELAY_SECONDS: Final[float] = 0.2
 
 _SENTINEL = object()
 
@@ -225,14 +223,15 @@ class DistributedClient:
             self.stop_event.set()
 
     def _discover_initial_frontend(self) -> tuple[tuple[str, int], str]:
-        last_exc: RuntimeError | None = None
-        for attempt in range(1, STARTUP_DISCOVERY_ATTEMPTS + 1):
+        attempt = 0
+        while not self.stop_event.is_set():
+            attempt += 1
             t0 = time.monotonic()
             print(
                 client_discovery_attempt(
                     self.client_endpoint,
                     attempt,
-                    STARTUP_DISCOVERY_ATTEMPTS,
+                    0,
                     self.port,
                 ),
                 flush=True,
@@ -256,8 +255,7 @@ class DistributedClient:
                     flush=True,
                 )
                 return addr, fid
-            except RuntimeError as exc:
-                last_exc = exc
+            except RuntimeError:
                 elapsed = time.monotonic() - t0
                 print(
                     client_discovery_result(
@@ -268,14 +266,14 @@ class DistributedClient:
                     ),
                     flush=True,
                 )
-                if attempt < STARTUP_DISCOVERY_ATTEMPTS:
-                    time.sleep(STARTUP_DISCOVERY_RETRY_DELAY_SECONDS)
-        assert last_exc is not None
-        raise last_exc
+        raise RuntimeError("descoberta interrompida")
 
     def run(self) -> None:
         try:
             self.server_addr, self.frontend_id = self._discover_initial_frontend()
+        except KeyboardInterrupt:
+            self.sock.close()
+            return
         except RuntimeError as exc:
             print(
                 format_client_log(self.client_endpoint, f"error {exc}"),

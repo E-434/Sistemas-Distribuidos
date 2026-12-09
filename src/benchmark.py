@@ -25,6 +25,18 @@ NUM_REQUESTS: Final[int] = 1_000_000
 VALUE: Final[int] = 1
 
 
+def discover_frontend_forever(
+    sock: socket.socket,
+    port: int,
+    client_id: str,
+) -> tuple[tuple[str, int], str]:
+    while True:
+        try:
+            return discover_frontend(sock, port, client_id)
+        except RuntimeError:
+            continue
+
+
 def wait_for_ack(
     sock: socket.socket,
     frontend_addr: tuple[str, int],
@@ -86,7 +98,7 @@ def main() -> None:
     client_id = uuid.uuid4().hex
 
     try:
-        server_addr, frontend_id = discover_frontend(sock, port, client_id)
+        server_addr, frontend_id = discover_frontend_forever(sock, port, client_id)
         fe_endpoint = f"{server_addr[0]}:{server_addr[1]}"
 
         print(client_server_addr(client_endpoint, fe_endpoint, frontend_id))
