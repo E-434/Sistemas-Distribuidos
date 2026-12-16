@@ -10,7 +10,7 @@ import time
 import uuid
 from typing import Final, List, Optional
 
-from descoberta import discover_frontend
+from descoberta import discover_frontend, discover_frontend_forever
 from interface import client_server_addr, format_client_log
 from protocolo import (
     TYPE_SUM_RESULT,
@@ -120,7 +120,7 @@ def main() -> None:
     client_id = uuid.uuid4().hex
 
     try:
-        server_addr, frontend_id = discover_frontend(sock, port, client_id)
+        server_addr, frontend_id = discover_frontend_forever(sock, port, client_id)
         fe_endpoint = f"{server_addr[0]}:{server_addr[1]}"
 
         print(client_server_addr(client_endpoint, fe_endpoint, frontend_id))

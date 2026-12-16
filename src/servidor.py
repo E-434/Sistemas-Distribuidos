@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+import ipaddress
 import socket
 import sys
 import threading
@@ -73,7 +74,12 @@ REGISTRATION_TIMEOUT_SECONDS: Final[float] = 1.0
 REGISTRATION_ATTEMPTS: Final[int] = 5
 STARTUP_DISCOVERY_ATTEMPTS: Final[int] = 2
 ELECTION_HOP_MAX_RETRIES: Final[int] = 1
+MAX_QUEUED_REQUESTS_PER_WORKER: Final[int] = 4
+REQUEST_OVERLOAD_LOG_INTERVAL_SECONDS: Final[float] = 1.0
 UINT64_MAX: Final[int] = (1 << 64) - 1
+LOOPBACK_IPS: Final[frozenset[str]] = frozenset(
+    {"127.0.0.1", "0.0.0.0", "localhost"}
+)
 
 
 def _log(message: str) -> None:
@@ -81,9 +87,17 @@ def _log(message: str) -> None:
 
 
 def _local_ip_for(peer_ip: str = "8.8.8.8") -> str:
-    if peer_ip in ("127.0.0.1", "localhost"):
+    if peer_ip in LOOPBACK_IPS:
         return get_local_ip("8.8.8.8")
     return get_local_ip(peer_ip)
+
+
+def _is_valid_ip(ip: str) -> bool:
+    try:
+        ipaddress.ip_address(ip)
+        return True
+    except ValueError:
+        return False
 
 
 class FrontendServer:
@@ -139,6 +153,11 @@ class FrontendServer:
             max_workers=self.cluster_config.worker_threads,
             thread_name_prefix="fe-worker",
         )
+        self._request_slots = threading.BoundedSemaphore(
+            self.cluster_config.worker_threads
+            * (MAX_QUEUED_REQUESTS_PER_WORKER + 1)
+        )
+        self._last_request_overload_log = 0.0
         self.registered_replicas: dict[str, ReplicaDescriptor] = {}
         self.op_log: dict[int, dict[str, Any]] = {}
         self.op_log_order: deque[int] = deque()
@@ -160,9 +179,10 @@ class FrontendServer:
                     and isinstance(rport, int)
                     and rport > 0
                 ):
+                    normalized_host = self._normalize_peer_ip(host)
                     self.registered_replicas[nid] = ReplicaDescriptor(
                         node_id=nid,
-                        host=host,
+                        host=normalized_host,
                         port=rport,
                         ring_port=rport,
                         last_seen=now,
@@ -171,6 +191,11 @@ class FrontendServer:
 
     def _fe_log(self, message: str) -> None:
         print(format_fe_log(message), flush=True)
+
+    def _normalize_peer_ip(self, ip: str) -> str:
+        if ip in LOOPBACK_IPS:
+            return self.host_ip
+        return ip
 
     def _state_snapshot_payload(self) -> dict[str, Any]:
         clients_payload: dict[str, dict[str, int]] = {}
@@ -384,7 +409,7 @@ class FrontendServer:
         should_broadcast = False
         with self._lock:
             replica = self.registered_replicas.get(node_id)
-            if replica is None or replica.host != sender[0]:
+            if replica is None or replica.host != self._normalize_peer_ip(sender[0]):
                 return
 
             replica.last_seen = time.monotonic()
@@ -427,7 +452,7 @@ class FrontendServer:
 
         with self._lock:
             replica = self.registered_replicas.get(node_id)
-            if replica is None or replica.host != sender[0]:
+            if replica is None or replica.host != self._normalize_peer_ip(sender[0]):
                 return
 
             resent = 0
@@ -463,12 +488,13 @@ class FrontendServer:
         if not isinstance(node_id, str):
             return
         should_broadcast = False
+        normalized_host = self._normalize_peer_ip(sender[0])
         with self._lock:
             replica = self.registered_replicas.get(node_id)
             if replica is None:
                 replica = ReplicaDescriptor(
                     node_id=node_id,
-                    host=sender[0],
+                    host=normalized_host,
                     port=sender[1],
                     ring_port=sender[1],
                     last_seen=time.monotonic(),
@@ -480,11 +506,12 @@ class FrontendServer:
                     f"replica_rejoined node_id {node_id} addr {sender[0]}:{sender[1]} "
                     f"active_replicas {len(self.active_replicas())}"
                 )
-            elif replica.host != sender[0]:
+            elif replica.host != normalized_host:
                 return
             else:
                 was_suspect = replica.status != "active"
                 replica.last_seen = time.monotonic()
+                replica.host = normalized_host
                 replica.port = sender[1]
                 replica.ring_port = sender[1]
                 replica.status = "active"
@@ -555,31 +582,44 @@ class FrontendServer:
             and not isinstance(ring_port, bool)
             and 1 <= ring_port <= 65535
         )
+        should_broadcast = False
+        known_replica = False
+        normalized_host = self._normalize_peer_ip(sender[0])
         with self._lock:
             if accepted:
                 previous = self.registered_replicas.get(node_id)
+                known_replica = previous is not None
                 replica = ReplicaDescriptor(
                     node_id=node_id,
-                    host=sender[0],
+                    host=normalized_host,
                     port=listen_port,
                     ring_port=ring_port,
                     last_seen=time.monotonic(),
                     status="active",
                 )
                 is_new = node_id not in self.registered_replicas
+                endpoint_changed = (
+                    previous is None
+                    or previous.host != replica.host
+                    or previous.port != replica.port
+                    or previous.ring_port != replica.ring_port
+                    or previous.status != "active"
+                )
                 self.registered_replicas[node_id] = replica
                 active_now = len(self.active_replicas())
-                action = "registered" if is_new else "registration_refreshed"
-                self._fe_log(
-                    f"{action} replica_manager {node_id} "
-                    f"addr {replica.host}:{replica.port} "
-                    f"active_replicas {active_now} "
-                    f"quorum_target {self.cluster_config.quorum_target(active_now)}"
-                )
-                if previous is not None and previous.host != sender[0]:
+                if endpoint_changed:
+                    should_broadcast = True
+                    action = "registered" if is_new else "registration_refreshed"
+                    self._fe_log(
+                        f"{action} replica_manager {node_id} "
+                        f"addr {replica.host}:{replica.port} "
+                        f"active_replicas {active_now} "
+                        f"quorum_target {self.cluster_config.quorum_target(active_now)}"
+                    )
+                if previous is not None and previous.host != normalized_host:
                     self._fe_log(
                         f"replica_endpoint_changed node_id {node_id} "
-                        f"old_host {previous.host} new_host {sender[0]}"
+                        f"old_host {previous.host} new_host {normalized_host}"
                     )
             else:
                 node_id = node_id if isinstance(node_id, str) else "invalid"
@@ -588,24 +628,61 @@ class FrontendServer:
             snapshot_payload = self._state_snapshot_payload() if accepted else None
             history_payload = self._history_payload() if accepted else None
 
-        self.sock.sendto(
-            make_replica_registered(
+        try:
+            response = make_replica_registered(
                 node_id,
                 self.frontend_id,
                 accepted,
                 members=members_payload,
                 state_snapshot=snapshot_payload,
                 history=history_payload,
-            ),
-            sender,
-        )
-        if accepted:
+            )
+        except ValueError as exc:
+            self._fe_log(
+                f"registration_snapshot_too_large node_id {node_id} "
+                f"known_replica {known_replica} error {exc}"
+            )
+            if accepted and not known_replica:
+                with self._lock:
+                    self.registered_replicas.pop(node_id, None)
+                    self.replica_progress.pop(node_id, None)
+                should_broadcast = True
+            if accepted and known_replica:
+                fallback_snapshot = dict(snapshot_payload or {})
+                fallback_snapshot.pop("clients", None)
+                try:
+                    response = make_replica_registered(
+                        node_id,
+                        self.frontend_id,
+                        True,
+                        members=members_payload,
+                        state_snapshot=fallback_snapshot,
+                    )
+                except ValueError as fallback_exc:
+                    self._fe_log(
+                        f"registration_minimal_fallback node_id {node_id} "
+                        f"error {fallback_exc}"
+                    )
+                    response = make_replica_registered(
+                        node_id,
+                        self.frontend_id,
+                        True,
+                    )
+            else:
+                response = make_replica_registered(
+                    node_id,
+                    self.frontend_id,
+                    False,
+                )
+        self.sock.sendto(response, sender)
+        if should_broadcast:
             self.broadcast_ring_members()
 
-    def _dispatch_datagram(self, data: bytes, sender: tuple[str, int]) -> None:
-        message = decode_message(data)
-        if message is None:
-            return
+    def _dispatch_message(
+        self,
+        message: dict[str, Any],
+        sender: tuple[str, int],
+    ) -> None:
         message_type = message.get("type")
         if message_type == TYPE_DISCOVER_FRONTEND:
             self.process_discovery(sender)
@@ -625,8 +702,12 @@ class FrontendServer:
             leader_port = message.get("leader_port")
             if (
                 isinstance(leader_id, str)
+                and bool(leader_id)
                 and isinstance(leader_ip, str)
                 and isinstance(leader_port, int)
+                and not isinstance(leader_port, bool)
+                and 1 <= leader_port <= 65535
+                and _is_valid_ip(leader_ip)
                 and leader_id != self.frontend_id
                 and ip_priority_key(leader_ip, leader_port, leader_id)
                 > ip_priority_key(self.host_ip, self.port, self.frontend_id)
@@ -652,6 +733,46 @@ class FrontendServer:
                 sender,
             )
 
+    def _submit_sum_request(
+        self,
+        message: dict[str, Any],
+        sender: tuple[str, int],
+    ) -> None:
+        if not self._request_slots.acquire(blocking=False):
+            now = time.monotonic()
+            if (
+                now - self._last_request_overload_log
+                >= REQUEST_OVERLOAD_LOG_INTERVAL_SECONDS
+            ):
+                self._last_request_overload_log = now
+                self._fe_log(
+                    "request_overload dropping_sum_request; client_retry_required"
+                )
+            return
+
+        try:
+            future = self._executor.submit(self._dispatch_message, message, sender)
+        except RuntimeError:
+            self._request_slots.release()
+            raise
+        future.add_done_callback(self._request_finished)
+
+    def _request_finished(self, future: Future[Any]) -> None:
+        self._request_slots.release()
+        error = future.exception()
+        if error is not None:
+            self._fe_log(f"request_worker_failed error {error!r}")
+
+    def _dispatch_received_message(
+        self,
+        message: dict[str, Any],
+        sender: tuple[str, int],
+    ) -> None:
+        if message.get("type") == TYPE_SUM_REQUEST:
+            self._submit_sum_request(message, sender)
+        else:
+            self._dispatch_message(message, sender)
+
     def run(self) -> None:
         print(
             server_started(
@@ -675,7 +796,9 @@ class FrontendServer:
                 except socket.timeout:
                     self.maintain()
                     continue
-                self._executor.submit(self._dispatch_datagram, data, sender)
+                message = decode_message(data)
+                if message is not None:
+                    self._dispatch_received_message(message, sender)
                 self.maintain()
         except KeyboardInterrupt:
             pass
@@ -707,6 +830,8 @@ class ReplicaManagerNode:
         self.frontend_addr = frontend_addr
         self.frontend_id = frontend_id
         self.cluster_config = cluster_config
+        self._election_failed_fe_id: str | None = None
+        self._dead_in_election: set[str] = set()
 
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
@@ -743,6 +868,27 @@ class ReplicaManagerNode:
         self._hop_seq = 0
         self._promoted_frontend: FrontendServer | None = None
 
+    def _normalize_peer_ip(self, ip: str) -> str:
+        if ip in LOOPBACK_IPS:
+            return self.local_ip
+        return ip
+
+    def _same_fe_host(self, addr_ip: str) -> bool:
+        if addr_ip == self.frontend_addr[0]:
+            return True
+        local_aliases = LOOPBACK_IPS | {self.local_ip}
+        return addr_ip in local_aliases and self.frontend_addr[0] in local_aliases
+
+    def _reset_election_state(self) -> None:
+        self.ring.election_active = False
+        self.ring.candidate = None
+        self.ring.origin_id = None
+        self.ring.pending_target = None
+        self.ring.hop_retries = 0
+        self.ring.hop_offset = 1
+        self._election_failed_fe_id = None
+        self._dead_in_election.clear()
+
     def _rm_log(self, message: str) -> None:
         print(format_rm_log(self.node_id, message), flush=True)
 
@@ -758,13 +904,16 @@ class ReplicaManagerNode:
                 isinstance(nid, str)
                 and nid
                 and nid != self.frontend_id
+                and nid not in self._dead_in_election
                 and isinstance(ip, str)
                 and ip
                 and isinstance(rport, int)
                 and not isinstance(rport, bool)
                 and 1 <= rport <= 65535
             ):
-                rebuilt.append(RingNodeInfo(node_id=nid, ip=ip, port=rport))
+                norm_ip = self._normalize_peer_ip(ip)
+                if _is_valid_ip(norm_ip):
+                    rebuilt.append(RingNodeInfo(node_id=nid, ip=norm_ip, port=rport))
         self.ring.replace_members(rebuilt)
 
     def _apply_snapshot_and_history(
@@ -855,7 +1004,10 @@ class ReplicaManagerNode:
                     continue
                 except socket.timeout:
                     break
-                if sender != self.frontend_addr:
+                if (
+                    sender[1] != self.frontend_addr[1]
+                    or not self._same_fe_host(sender[0])
+                ):
                     continue
                 message = decode_message(data)
                 if (
@@ -1015,6 +1167,7 @@ class ReplicaManagerNode:
             candidate_port=candidate.port,
             origin_id=origin_id,
             hop_index=self._hop_seq,
+            failed_frontend_id=self._election_failed_fe_id,
         )
         self.sock.sendto(packet, (target.ip, target.port))
         self._rm_log(
@@ -1024,6 +1177,10 @@ class ReplicaManagerNode:
         )
 
     def start_election(self) -> None:
+        self._dead_in_election.clear()
+        self._dead_in_election.add(self.frontend_id)
+        self.ring.remove_member(self.frontend_id)
+        self._election_failed_fe_id = self.frontend_id
         self.ring.election_active = True
         self.ring.candidate = self.ring.self_info
         self.ring.origin_id = self.node_id
@@ -1040,7 +1197,9 @@ class ReplicaManagerNode:
                 "ring_port": m.port,
             }
             for m in self.ring.members
-            if m.node_id != self.node_id and m.node_id != leader_id
+            if m.node_id != self.node_id
+            and m.node_id != leader_id
+            and m.node_id not in self._dead_in_election
         ]
         fe_sock: socket.socket | None = None
         last_exc: OSError | None = None
@@ -1082,11 +1241,8 @@ class ReplicaManagerNode:
         return True
 
     def _announce_coordinator(self, winner: RingNodeInfo) -> None:
-        self.ring.election_active = False
-        self.ring.pending_target = None
-        self.ring.hop_retries = 0
+        self._reset_election_state()
         self.ring.remove_member(winner.node_id)
-        self.ring.hop_offset = 1
         target = self.ring.next_hop(offset=1)
         packet = make_coordinator(
             sender_id=self.node_id,
@@ -1138,13 +1294,35 @@ class ReplicaManagerNode:
         candidate_port = message.get("candidate_port")
         origin_id = message.get("origin_id")
         hop_index = message.get("hop_index")
+        failed_fe_id = message.get("failed_frontend_id")
         if not (
             isinstance(sender_id, str)
+            and bool(sender_id)
             and isinstance(candidate_id, str)
+            and bool(candidate_id)
             and isinstance(candidate_ip, str)
             and isinstance(candidate_port, int)
+            and not isinstance(candidate_port, bool)
+            and 1 <= candidate_port <= 65535
             and isinstance(origin_id, str)
+            and bool(origin_id)
             and isinstance(hop_index, int)
+            and not isinstance(hop_index, bool)
+            and hop_index > 0
+            and isinstance(sender[1], int)
+            and 1 <= sender[1] <= 65535
+        ):
+            return
+
+        if failed_fe_id is None:
+            failed_fe_id = self.frontend_id
+        elif not isinstance(failed_fe_id, str) or not failed_fe_id:
+            return
+
+        normalized_sender_ip = self._normalize_peer_ip(sender[0])
+        normalized_candidate_ip = self._normalize_peer_ip(candidate_ip)
+        if not _is_valid_ip(normalized_sender_ip) or not _is_valid_ip(
+            normalized_candidate_ip
         ):
             return
 
@@ -1152,21 +1330,66 @@ class ReplicaManagerNode:
             make_election_ack(self.node_id, origin_id, hop_index),
             sender,
         )
+
+        if failed_fe_id != self.frontend_id or candidate_id == self.frontend_id:
+            if not self.ring.election_active and self.frontend_id != self.node_id:
+                self.sock.sendto(
+                    make_coordinator(
+                        self.node_id,
+                        self.frontend_id,
+                        self.frontend_addr[0],
+                        self.frontend_addr[1],
+                        self.node_id,
+                    ),
+                    sender,
+                )
+            return
+
         self._rm_log(
             f"election_received from {sender_id} candidate {candidate_id} "
-            f"ip {candidate_ip} origin {origin_id}"
+            f"ip {normalized_candidate_ip} origin {origin_id}"
         )
 
-        if sender_id != self.frontend_id:
-            self.ring.upsert_member(sender_id, sender[0], sender[1])
-        if candidate_id != self.frontend_id:
-            self.ring.upsert_member(candidate_id, candidate_ip, candidate_port)
+        if not self.ring.election_active:
+            self._dead_in_election.clear()
+            self._dead_in_election.add(self.frontend_id)
+            self.ring.remove_member(self.frontend_id)
+            self._election_failed_fe_id = failed_fe_id
+            self.ring.election_active = True
+
+        if (
+            sender_id in self._dead_in_election
+            or candidate_id in self._dead_in_election
+        ):
+            return
+
+        if (
+            sender_id != self.frontend_id
+            and sender_id not in self._dead_in_election
+        ):
+            self.ring.upsert_member(sender_id, normalized_sender_ip, sender[1])
+        if (
+            candidate_id != self.frontend_id
+            and candidate_id not in self._dead_in_election
+        ):
+            self.ring.upsert_member(
+                candidate_id,
+                normalized_candidate_ip,
+                candidate_port,
+            )
 
         incoming_candidate = RingNodeInfo(
             node_id=candidate_id,
-            ip=candidate_ip,
+            ip=normalized_candidate_ip,
             port=candidate_port,
         )
+        current_candidate = self.ring.candidate
+        if (
+            current_candidate is not None
+            and current_candidate.priority > incoming_candidate.priority
+        ):
+            return
+
         if incoming_candidate.priority > self.ring.self_info.priority:
             chosen = incoming_candidate
             next_origin = origin_id
@@ -1181,16 +1404,34 @@ class ReplicaManagerNode:
             self._announce_coordinator(chosen)
             return
 
-        self.ring.election_active = True
         self.ring.candidate = chosen
         self.ring.origin_id = next_origin
         self.ring.hop_offset = 1
         self.ring.hop_retries = 0
         self._send_election_to_hop(chosen, next_origin)
 
-    def _handle_election_ack(self, message: dict[str, Any]) -> None:
+    def _handle_election_ack(
+        self,
+        message: dict[str, Any],
+        sender: tuple[str, int],
+    ) -> None:
+        sender_id = message.get("sender_id")
+        origin_id = message.get("origin_id")
         hop_index = message.get("hop_index")
-        if isinstance(hop_index, int) and hop_index == self._hop_seq:
+        target = self.ring.pending_target
+        if (
+            target is not None
+            and isinstance(sender_id, str)
+            and bool(sender_id)
+            and sender_id == target.node_id
+            and sender == (target.ip, target.port)
+            and isinstance(origin_id, str)
+            and origin_id == self.ring.origin_id
+            and isinstance(hop_index, int)
+            and not isinstance(hop_index, bool)
+            and hop_index > 0
+            and hop_index == self._hop_seq
+        ):
             self.ring.pending_target = None
             self.ring.hop_retries = 0
 
@@ -1201,27 +1442,32 @@ class ReplicaManagerNode:
         origin_id = message.get("origin_id")
         if not (
             isinstance(leader_id, str)
+            and bool(leader_id)
             and isinstance(leader_ip, str)
             and isinstance(leader_port, int)
+            and not isinstance(leader_port, bool)
+            and 1 <= leader_port <= 65535
             and isinstance(origin_id, str)
+            and bool(origin_id)
         ):
             return
 
         if leader_id == self.node_id:
             return
 
+        normalized_leader_ip = self._normalize_peer_ip(leader_ip)
+        if not _is_valid_ip(normalized_leader_ip):
+            return
+
         already_known = (
             not self.ring.election_active
             and self.frontend_id == leader_id
-            and self.frontend_addr == (leader_ip, leader_port)
+            and self.frontend_addr == (normalized_leader_ip, leader_port)
         )
-        self.ring.election_active = False
-        self.ring.pending_target = None
-        self.ring.hop_retries = 0
+        self._reset_election_state()
         self.ring.remove_member(leader_id)
-        self.ring.hop_offset = 1
         self.frontend_id = leader_id
-        self.frontend_addr = (leader_ip, leader_port)
+        self.frontend_addr = (normalized_leader_ip, leader_port)
         self.membership.leader_id = leader_id
         self._last_fe_contact = time.monotonic()
         self._fe_failed_reported = False
@@ -1230,7 +1476,8 @@ class ReplicaManagerNode:
             return
 
         self._rm_log(
-            f"coordinator_recognized leader_id {leader_id} addr {leader_ip}:{leader_port}"
+            f"coordinator_recognized leader_id {leader_id} "
+            f"addr {normalized_leader_ip}:{leader_port}"
         )
 
         self._send_reregister_nonblocking()
@@ -1242,7 +1489,7 @@ class ReplicaManagerNode:
                     make_coordinator(
                         self.node_id,
                         leader_id,
-                        leader_ip,
+                        normalized_leader_ip,
                         leader_port,
                         origin_id,
                     ),
@@ -1268,10 +1515,20 @@ class ReplicaManagerNode:
             f"election_hop_timeout unreachable {failed_node.node_id} "
             f"({failed_node.ip}:{failed_node.port})"
         )
+        self._dead_in_election.add(failed_node.node_id)
         self.ring.remove_member(failed_node.node_id)
-        next_node = self.ring.skip_unresponsive_hop()
-        if next_node is None or next_node.node_id == self.node_id:
-            self._announce_coordinator(self.ring.self_info)
+        self.ring.hop_offset = 1
+        self.ring.hop_retries = 0
+
+        if candidate.node_id == failed_node.node_id:
+            candidate = self.ring.self_info
+            origin = self.node_id
+            self.ring.candidate = candidate
+            self.ring.origin_id = origin
+
+        next_node = self.ring.next_hop(offset=1)
+        if next_node.node_id == self.node_id:
+            self._announce_coordinator(candidate)
         else:
             self._send_election_to_hop(candidate, origin)
 
@@ -1336,13 +1593,19 @@ class ReplicaManagerNode:
                 if msg_type == TYPE_ORDERED_REQUEST:
                     self.handle_ordered_request(message)
                 elif msg_type == TYPE_REPLICA_HEARTBEAT_ACK:
-                    if message.get("frontend_id") == self.frontend_id:
+                    if (
+                        message.get("frontend_id") == self.frontend_id
+                        and sender[1] == self.frontend_addr[1]
+                        and self._same_fe_host(sender[0])
+                    ):
                         self._last_fe_contact = time.monotonic()
                         self._fe_failed_reported = False
                 elif msg_type == TYPE_REPLICA_REGISTERED:
                     if (
                         message.get("node_id") == self.node_id
                         and message.get("accepted") is True
+                        and sender[1] == self.frontend_addr[1]
+                        and self._same_fe_host(sender[0])
                     ):
                         self._last_fe_contact = time.monotonic()
                         self._fe_failed_reported = False
@@ -1355,12 +1618,12 @@ class ReplicaManagerNode:
                         )
                 elif msg_type == TYPE_RING_MEMBERS:
                     members = message.get("members")
-                    if isinstance(members, list):
+                    if not self.ring.election_active and isinstance(members, list):
                         self._ingest_members(members)
                 elif msg_type == TYPE_ELECTION:
                     self._handle_election_msg(message, sender)
                 elif msg_type == TYPE_ELECTION_ACK:
-                    self._handle_election_ack(message)
+                    self._handle_election_ack(message, sender)
                 elif msg_type == TYPE_COORDINATOR:
                     self._handle_coordinator_msg(message)
 

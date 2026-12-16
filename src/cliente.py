@@ -27,8 +27,8 @@ from processamento import UINT64_MAX, send_request, wait_for_ack
 from protocolo import STATUS_DUPLICATE, STATUS_PROCESSED
 
 DEFAULT_TIMEOUT_SECONDS: Final[float] = 0.010
+MAX_RETRY_TIMEOUT_SECONDS: Final[float] = 0.5
 REDISCOVER_AFTER_RETRIES: Final[int] = 5
-STARTUP_DISCOVERY_ATTEMPTS: Final[int] = 25
 STARTUP_DISCOVERY_RETRY_DELAY_SECONDS: Final[float] = 0.2
 
 _SENTINEL = object()
@@ -143,10 +143,11 @@ class DistributedClient:
                 current_id = request_id
                 first_attempt = True
                 retries_without_ack = 0
+                retry_timeout = self.timeout
 
                 while not self.stop_event.is_set():
                     try:
-                        self.sock.settimeout(self.timeout)
+                        self.sock.settimeout(retry_timeout)
                         assert self.server_addr is not None
                         send_request(
                             self.sock,
@@ -190,8 +191,13 @@ class DistributedClient:
                     )
                     if ack is None:
                         retries_without_ack += 1
+                        retry_timeout = min(
+                            retry_timeout * 2,
+                            max(self.timeout, MAX_RETRY_TIMEOUT_SECONDS),
+                        )
                         if retries_without_ack >= REDISCOVER_AFTER_RETRIES:
                             retries_without_ack = 0
+                            retry_timeout = self.timeout
                             self._try_rediscover_frontend()
                         continue
 
@@ -225,14 +231,15 @@ class DistributedClient:
             self.stop_event.set()
 
     def _discover_initial_frontend(self) -> tuple[tuple[str, int], str]:
-        last_exc: RuntimeError | None = None
-        for attempt in range(1, STARTUP_DISCOVERY_ATTEMPTS + 1):
+        attempt = 0
+        while not self.stop_event.is_set():
+            attempt += 1
             t0 = time.monotonic()
             print(
                 client_discovery_attempt(
                     self.client_endpoint,
                     attempt,
-                    STARTUP_DISCOVERY_ATTEMPTS,
+                    0,
                     self.port,
                 ),
                 flush=True,
@@ -268,14 +275,17 @@ class DistributedClient:
                     ),
                     flush=True,
                 )
-                if attempt < STARTUP_DISCOVERY_ATTEMPTS:
-                    time.sleep(STARTUP_DISCOVERY_RETRY_DELAY_SECONDS)
-        assert last_exc is not None
-        raise last_exc
+                if self.stop_event.wait(STARTUP_DISCOVERY_RETRY_DELAY_SECONDS):
+                    break
+        raise RuntimeError("descoberta interrompida")
 
     def run(self) -> None:
         try:
             self.server_addr, self.frontend_id = self._discover_initial_frontend()
+        except KeyboardInterrupt:
+            self.stop_event.set()
+            self.sock.close()
+            return
         except RuntimeError as exc:
             print(
                 format_client_log(self.client_endpoint, f"error {exc}"),

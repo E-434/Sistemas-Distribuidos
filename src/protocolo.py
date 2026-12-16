@@ -268,18 +268,20 @@ def make_election(
     candidate_port: int,
     origin_id: str,
     hop_index: int,
+    failed_frontend_id: str | None = None,
 ) -> bytes:
-    return encode_message(
-        {
-            "type": TYPE_ELECTION,
-            "sender_id": sender_id,
-            "candidate_id": candidate_id,
-            "candidate_ip": candidate_ip,
-            "candidate_port": candidate_port,
-            "origin_id": origin_id,
-            "hop_index": hop_index,
-        }
-    )
+    payload: dict[str, Any] = {
+        "type": TYPE_ELECTION,
+        "sender_id": sender_id,
+        "candidate_id": candidate_id,
+        "candidate_ip": candidate_ip,
+        "candidate_port": candidate_port,
+        "origin_id": origin_id,
+        "hop_index": hop_index,
+    }
+    if failed_frontend_id:
+        payload["failed_frontend_id"] = failed_frontend_id
+    return encode_message(payload)
 
 
 def make_election_ack(
